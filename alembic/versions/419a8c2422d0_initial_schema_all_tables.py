@@ -20,6 +20,10 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     """Upgrade schema."""
+    # Databases created earlier by SQLModel's create_all already have these tables.
+    if sa.inspect(op.get_bind()).has_table('chatsession'):
+        return
+
     op.create_table(
         'chatsession',
         sa.Column('id', sa.Integer(), nullable=False),

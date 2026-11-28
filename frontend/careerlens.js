@@ -1,4 +1,7 @@
-const API_BASE_URL = 'http://localhost:8000';
+// Behind Nginx (port 80/443) the API is same-origin under /api; otherwise call it directly.
+const API_BASE_URL = window.location.protocol !== 'file:' && ['', '80', '443'].includes(window.location.port)
+    ? '/api'
+    : 'http://localhost:8000';
 let currentSessionId = null;
 
 function showCareerError(message) {

@@ -1,0 +1,54 @@
+# CareerLens — production overrides (HTTPS, no internal ports exposed)
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Requires DOMAIN in .env and a certificate (run deploy/init-tls.sh once).
+
+services:
+
+  postgres:
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
+  api:
+    ports: !reset []
+    environment:
+      # Only Nginx can reach the API, so trust its X-Forwarded-For for rate limits
+      FORWARDED_ALLOW_IPS: "*"
+
+  nginx:
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env}
+    volumes:
+      - ./nginx/prod.conf.template:/etc/nginx/prod.conf.template:ro
+      - certbot_conf:/etc/letsencrypt:ro
+      - certbot_www:/var/www/certbot:ro
+    # Render the config, then reload every 6h to pick up renewed certificates
+    command:
+      - /bin/sh
+      - -c
+      - >
+        envsubst '$${DOMAIN}' < /etc/nginx/prod.conf.template > /tmp/nginx.conf &&
+        { while sleep 6h; do nginx -c /tmp/nginx.conf -s reload; done & } &&
+        exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+
+  certbot:
+    image: certbot/certbot:latest
+    container_name: careerlens_certbot
+    restart: unless-stopped
+    volumes:
+      - certbot_conf:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >
+        trap exit TERM;
+        while :; do certbot renew --webroot -w /var/www/certbot --quiet; sleep 12h & wait $$!; done
+
+volumes:
+  certbot_conf:
+  certbot_www:

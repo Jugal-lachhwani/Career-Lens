@@ -200,7 +200,7 @@ def test_job_search_async(user_input: str, resume_path: Path) -> bool:
         attempt += 1
         try:
             poll_response = requests.get(
-                f"{API_URL}/tasks/{task_id}", timeout=10
+                f"{API_URL}/tasks/{task_id}", headers=AUTH_HEADERS, timeout=10
             )
             poll_body = poll_response.json()
         except Exception as exc:

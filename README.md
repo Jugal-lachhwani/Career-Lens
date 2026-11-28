@@ -97,14 +97,13 @@ flowchart LR
 
     N -->|"/"| F["Static frontend<br/>(HTML · CSS · JS)"]
     N -->|"/api/*"| A
-    A --> G
     A --> B
     B --> G
     B --> P
     G --> L
     G --> AP
     A --> P
-    A -.-> R
+    A -->|enqueue / poll| R
     W --> R
     W --> G
 ```
@@ -116,13 +115,16 @@ sequenceDiagram
     autonumber
     actor User
     participant API as FastAPI
+    participant Q as Redis + Celery
     participant WF as LangGraph Workflow
     participant AP as Apify
     participant LLM as LLM (NIM)
     participant DB as PostgreSQL
 
     User->>API: POST /process-job-search (query + resume.pdf)
-    API->>WF: invoke(user_input, resume_path)
+    API->>Q: enqueue task
+    API-->>User: 202 { task_id }
+    Q->>WF: invoke(user_input, resume_path)
     par Job branch
         WF->>LLM: parse query → search filters
         WF->>AP: scrape LinkedIn jobs
@@ -133,9 +135,10 @@ sequenceDiagram
         WF->>LLM: extract skills, profile, experience…
     end
     WF->>LLM: score + feedback (resume × each job)
-    WF-->>API: summaries, feedbacks, resume fields
-    API->>DB: save listings, analyses, search history
-    API-->>User: JSON results
+    WF-->>Q: summaries, feedbacks, resume fields
+    Q->>DB: save listings, analyses, search history
+    User->>API: GET /tasks/{task_id} (polls)
+    API-->>User: status and JSON results
 ```
 
 ### Design principles
@@ -143,7 +146,7 @@ sequenceDiagram
 - **LLMs extract; code decides.** Models turn unstructured text into validated Pydantic objects. Counting skills, ranking roles, and computing skill gaps are plain Python, so those numbers are reproducible and can't be hallucinated.
 - **Parallel by construction.** The resume and the job postings don't depend on each other until scoring, so the graph processes them concurrently.
 - **Grounded chat.** Every chatbot answer starts with a tool-derived section and *then* adds a "Coach note" from the LLM. If the LLM call fails, the user still gets the grounded part.
-- **Production-shaped from day one.** Multi-stage non-root Docker image, healthchecks on every service, connection pooling, rate limiting at two layers, and Alembic migrations.
+- **Production-shaped from day one.** Multi-stage non-root Docker image, healthchecks on every service, connection pooling, rate limiting at two layers, automated migrations, and CI/CD.
 
 ---
 
@@ -203,10 +206,10 @@ flowchart TD
 
 | Purpose | Tables | Managed by |
 |---|---|---|
-| **App data** (what users did) | `joblisting`, `jobanalysis`, `searchhistory`, `chatsession`, `chatmessage` | SQLModel; created at API start-up |
-| **Analytics store** (what the market looks like) | `jobs_raw` (exact scraper output as JSONB, deduplicated by Apify ID) → `job_features` (title, company, location, posting date, extracted `skills` as JSONB) | SQLAlchemy models in `src/Postres`; created by `create_table.py` |
+| **App data** (what users did) | `joblisting`, `jobanalysis`, `searchhistory`, `chatsession`, `chatmessage` | SQLModel; Alembic migrations |
+| **Analytics store** (what the market looks like) | `jobs_raw` (exact scraper output as JSONB, deduplicated by Apify ID) → `job_features` (title, company, location, posting date, extracted `skills` as JSONB) | SQLAlchemy models in `src/Postres`; Alembic migrations |
 
-Keeping the raw scrape as JSONB means features can be re-extracted later with a better prompt or model without re-scraping. An Alembic migration covers the app-data schema.
+Keeping the raw scrape as JSONB means features can be re-extracted later with a better prompt or model without re-scraping. Alembic migrations cover both sets of tables and run before the API starts.
 
 ### The analytics ingestion pipeline
 
@@ -229,11 +232,11 @@ Phase 2 only processes raw jobs that don't yet have features, retries each LLM c
 | **Rate limiting** | Nginx: 10 req/s per IP, burst 30. App: SlowAPI — `5/min` on job search, `20/min` on chat. |
 | **Auth** | Optional `X-API-Key` header on search and chat endpoints; keys come from `API_KEYS`. Auth is automatically off when no keys are configured (local dev). |
 | **CORS** | Explicit origin allow-list from `ALLOWED_ORIGINS`, GET/POST only. |
-| **Uploads** | PDF only, 10 MB cap at Nginx, written to a temp file and deleted in a `finally` block. |
+| **Uploads** | PDF only, 10 MB cap at Nginx, written to a temp file and deleted once processing finishes. |
 | **Containers** | Multi-stage build, non-root user, healthchecks on Postgres, Redis, API, and Nginx; API waits for healthy dependencies. |
 | **DB** | Connection pool (10 + 20 overflow), pre-ping, 30-min recycle; start-up table creation retries to survive multi-worker races. |
 | **Security headers** | `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy` set by Nginx. |
-| **Background tasks** | Celery is configured with JSON serialisation, late ack, 2 retries, and 4-min soft / 5-min hard time limits. |
+| **Background tasks** | Job searches run on Celery, configured with JSON serialisation, late ack, 2 retries, and 4-min soft / 5-min hard time limits. |
 
 ### Technology choices
 
@@ -249,7 +252,7 @@ Phase 2 only processes raw jobs that don't yet have features, retries each LLM c
 | **Celery + Redis** | Background-task infrastructure for long-running workflows. |
 | **SlowAPI + Nginx** | Defence-in-depth rate limiting. |
 | **pypdf** | Resume text extraction. |
-| **Docker Compose** | One command to run all five services. |
+| **Docker Compose** | One command to run the whole stack. |
 
 ---
 
@@ -311,9 +314,6 @@ docker compose up --build -d
 The Job Search module works immediately. The **Dashboard** and the chatbot's **market insights** need the analytics tables populated:
 
 ```bash
-# one-time: create the analytics tables
-docker compose exec api python -m src.Postres.create_table
-
 # scrape live postings into jobs_raw (edit the actor_input in the script to change the query)
 docker compose exec api python -m src.pipeline.1_scrape_and_ingest
 
@@ -338,7 +338,10 @@ docker compose down -v              # stop and wipe database + Redis volumes
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 # Postgres must be running and DB_HOST=localhost in .env
+alembic upgrade head
 uvicorn src.api:app --reload --port 8000
+# job search also needs Redis and a worker (add --pool=solo on Windows)
+celery -A src.tasks worker --loglevel=info
 # then serve ./frontend with any static server, e.g.
 python -m http.server 3000 --directory frontend
 ```
@@ -346,8 +349,13 @@ python -m http.server 3000 --directory frontend
 ### Tests
 
 ```bash
-pytest tests/
+pip install -r requirements-dev.txt
+pytest          # needs PostgreSQL for the chat API tests
 ```
+
+### CI/CD and production
+
+GitHub Actions tests, builds and publishes the image. See [DEPLOYMENT.md](DEPLOYMENT.md) for HTTPS and server deployment.
 
 ---
 
@@ -357,7 +365,8 @@ Interactive docs live at `/docs`. Endpoints marked 🔑 require `X-API-Key` when
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/process-job-search` 🔑 | Form: `user_input`, `resume` (PDF). Runs the matching workflow and returns job summaries, scores, feedback, and parsed resume fields. *5 req/min.* |
+| `POST` | `/process-job-search` 🔑 | Form: `user_input`, `resume` (PDF). Queues the matching workflow and returns `202` with a `task_id`. *5 req/min.* |
+| `GET` | `/tasks/{task_id}` 🔑 | Task status; when `complete`, includes job summaries, scores, feedback, and parsed resume fields. |
 | `POST` | `/career-chat` 🔑 | Form: `question`, optional `session_id`, `resume` (PDF), `live_job_query`, `force_live_jobs`. Returns the answer plus tool-usage metadata and skill gaps. *20 req/min.* |
 | `GET` | `/career-chat/sessions` | List chat sessions. |
 | `GET` | `/career-chat/history/{session_id}` | Messages in a session. |
