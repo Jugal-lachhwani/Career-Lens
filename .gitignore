@@ -40,10 +40,16 @@ Thumbs.db
 
 trial/
 **test.py
+!conftest.py
 
 run_api.py
 scrape_linkedin_job.py
 
 **.db
 **.md
+!README.md
+!DEPLOYMENT.md
+!frontend/README.md
+!requirements.txt
+!requirements-dev.txt
 **.tex

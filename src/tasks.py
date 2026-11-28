@@ -55,9 +55,12 @@ celery_app.conf.update(
     task_acks_late=True,          # Acknowledge task only after completion (safe retries)
     task_reject_on_worker_lost=True,
 
-    # Windows compatibility — use threads instead of fork
-    # Switch to "prefork" on Linux for true multi-process parallelism
-    worker_pool=os.getenv("CELERY_POOL", "solo"),
+    # "prefork" runs tasks in parallel processes.
+    # Set CELERY_POOL=solo on Windows, which has no fork().
+    worker_pool=os.getenv("CELERY_POOL", "prefork"),
+
+    # Fail fast when Redis is unreachable so the API can answer with a 503
+    task_publish_retry_policy={"max_retries": 2, "interval_start": 0, "interval_step": 0.5},
 )
 
 
@@ -97,6 +100,35 @@ def _serialize_state(final_state: dict) -> dict:
     }
 
 
+def _save_results(user_input: str, resume_name: str, final_state: dict) -> None:
+    """Persist jobs and analyses. A database error must not discard the result."""
+    try:
+        from sqlmodel import Session
+        from src.Database.database import engine
+        from src.Database.db_operations import save_workflow_results
+
+        with Session(engine) as session:
+            save_workflow_results(
+                session,
+                user_input,
+                resume_name,
+                final_state.get("jobs", []),
+                final_state.get("job_summaries", []),
+                final_state.get("job_feedbacks", []),
+            )
+    except Exception as exc:
+        logger.error("Error saving workflow results to DB: %s", exc, exc_info=True)
+
+
+def _remove_file(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("Failed to delete temporary resume: %s", exc)
+
+
 # ---------------------------------------------------------------------------
 # Background task — executes the full LangGraph workflow
 # ---------------------------------------------------------------------------
@@ -105,13 +137,15 @@ def _serialize_state(final_state: dict) -> dict:
     max_retries=2,
     name="src.tasks.run_job_search_task",
 )
-def run_job_search_task(self, user_input: str, resume_path: str):
+def run_job_search_task(self, user_input: str, resume_path: str, resume_name: str):
     """
     Execute the CareerLens LangGraph workflow as a Celery background task.
 
     Args:
         user_input:   Natural-language job search query from the user.
         resume_path:  Path to the temporary PDF file saved by the API endpoint.
+                      Deleted here once the task will not run again.
+        resume_name:  Original file name, stored in the search history.
 
     Returns:
         dict: { "status": "complete", "data": { job_summaries, job_feedbacks,
@@ -148,7 +182,9 @@ def run_job_search_task(self, user_input: str, resume_path: str):
         final_state = workflow.app.invoke(initial_state)
         logger.info("Workflow completed [task_id=%s]", self.request.id)
 
+        _save_results(user_input, resume_name, final_state)
         serialized = _serialize_state(final_state)
+        _remove_file(resume_path)
         return {"status": "complete", "data": serialized}
 
     except Exception as exc:
@@ -158,5 +194,8 @@ def run_job_search_task(self, user_input: str, resume_path: str):
             str(exc),
             exc_info=True,
         )
+        # Keep the resume for the next attempt; delete it after the last one
+        if self.request.retries >= self.max_retries:
+            _remove_file(resume_path)
         # Retry with a 10-second back-off; raises MaxRetriesExceededError after 2 retries
         raise self.retry(exc=exc, countdown=10)

@@ -9,7 +9,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Form, Depends, Req
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import List, Literal, Optional
 import logging
 import tempfile
 import os
@@ -34,6 +34,7 @@ from slowapi.errors import RateLimitExceeded
 from contextlib import asynccontextmanager
 
 from src.graph import Workflow
+from src.tasks import celery_app, run_job_search_task
 from src.career_chatbot import CareerLensBot
 from src.Database.database import init_db, engine
 from src.models import JobListing, JobAnalysis, SearchHistory, ChatSession, ChatMessage
@@ -174,13 +175,25 @@ class ResumeFieldsResponse(BaseModel):
     Education: List[str]
 
 
-class JobSearchResponse(BaseModel):
-    """Complete job search response."""
-    success: bool
+class JobSearchResult(BaseModel):
+    """Output of a finished job search."""
     job_summaries: List[JobSummaryResponse]
     job_feedbacks: List[JobFeedbackResponse]
     resume_fields: ResumeFieldsResponse
-    message: str
+
+
+class TaskAcceptedResponse(BaseModel):
+    """Returned as soon as a job search is queued."""
+    task_id: str
+    poll_url: str
+
+
+class TaskStatusResponse(BaseModel):
+    """State of a queued job search."""
+    task_id: str
+    status: Literal["pending", "running", "complete", "failed"]
+    result: Optional[JobSearchResult] = None
+    error: Optional[str] = None
 
 
 class CareerChatResponse(BaseModel):
@@ -263,98 +276,72 @@ async def health_check():
 
 
 # ---------------------------------------------------------------------------
-# Synchronous job-search endpoint
+# Asynchronous job search: queue the workflow, then poll for the result
 # ---------------------------------------------------------------------------
 
-@app.post("/process-job-search", response_model=JobSearchResponse)
+@app.post("/process-job-search", response_model=TaskAcceptedResponse, status_code=202)
 @limiter.limit("5/minute")
 async def process_job_search(
     request: Request,
     user_input: str = Form(..., description="Enter your job search query"),
     resume: UploadFile = File(..., description="Upload Resume PDF file (must be .pdf file)"),
-    db_session: Session = Depends(get_db_session),
     _key: str = Depends(verify_api_key),
 ):
     """
-    Accepts a job search request and dispatches it to the LangGraph workflow.
+    Queue a job search for the Celery worker and return its task id.
+
+    The resume is written to the temp directory, which the API and worker
+    containers share. The worker deletes it when the task is finished.
     """
-    temp_resume_path = None
+    logger.info("Received job search request: %r", user_input)
+
+    if not resume.filename.endswith(".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF files are supported for resume."
+        )
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+        tmp.write(await resume.read())
+        resume_path = tmp.name
 
     try:
-        logger.info("Received job search request: %r", user_input)
-
-        if not resume.filename.endswith(".pdf"):
-            raise HTTPException(
-                status_code=400,
-                detail="Only PDF files are supported for resume."
-            )
-
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            content = await resume.read()
-            tmp.write(content)
-            temp_resume_path = tmp.name
-            logger.info("Resume saved to temporary path: %s", temp_resume_path)
-
-        workflow = get_workflow()
-        initial_state = {
-            "user_input": user_input,
-            "resume_path": temp_resume_path,
-            "visited_ids": set(),
-            "visited_ids_feedback": set(),
-        }
-
-        logger.info("Invoking LangGraph workflow")
-        final_state = workflow.app.invoke(initial_state)
-        logger.info("Workflow completed")
-        
-        jobs = final_state.get("jobs", [])
-        summaries = final_state.get("job_summaries", [])
-        feedbacks = final_state.get("job_feedbacks", [])
-        resume_fields = final_state.get("resume_fields")
-        
-        # Save results to database
-        try:
-            save_workflow_results(
-                db_session,
-                user_input,
-                resume.filename,
-                jobs,
-                summaries,
-                feedbacks
-            )
-        except Exception as e:
-            logger.error("Error saving workflow results to DB: %s", str(e))
-            # Continue even if DB save fails
-            
-        def _obj_to_dict(obj):
-            if hasattr(obj, "model_dump"):
-                return obj.model_dump()
-            if hasattr(obj, "dict"):
-                return obj.dict()
-            return obj
-            
-        return JobSearchResponse(
-            success=True,
-            job_summaries=[_obj_to_dict(s) for s in summaries],
-            job_feedbacks=[_obj_to_dict(f) for f in feedbacks],
-            resume_fields=_obj_to_dict(resume_fields) if resume_fields else {},
-            message="Job search completed successfully"
-        )
-
-    except HTTPException:
-        raise
+        task = run_job_search_task.delay(user_input, resume_path, resume.filename)
     except Exception as e:
-        logger.error("Error processing job search: %s", str(e), exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to process job search: {str(e)}",
+        os.unlink(resume_path)
+        logger.error("Could not queue job search: %s", str(e), exc_info=True)
+        raise HTTPException(status_code=503, detail="Task queue is unavailable. Try again shortly.")
+
+    logger.info("Queued job search [task_id=%s]", task.id)
+    return TaskAcceptedResponse(task_id=task.id, poll_url=f"/tasks/{task.id}")
+
+
+@app.get("/tasks/{task_id}", response_model=TaskStatusResponse)
+def get_task_status(task_id: str, _key: str = Depends(verify_api_key)):
+    """
+    Report the state of a queued job search.
+
+    Unknown or expired task ids are reported as "pending", because Celery
+    cannot tell them apart from tasks that have not started.
+    """
+    try:
+        task = celery_app.AsyncResult(task_id)
+        state = task.state
+        payload = task.result if state == "SUCCESS" else None
+    except Exception as e:
+        logger.error("Could not read task %s: %s", task_id, str(e), exc_info=True)
+        raise HTTPException(status_code=503, detail="Task queue is unavailable. Try again shortly.")
+
+    if state == "SUCCESS":
+        return TaskStatusResponse(task_id=task_id, status="complete", result=payload["data"])
+    if state in ("FAILURE", "REVOKED"):
+        return TaskStatusResponse(
+            task_id=task_id,
+            status="failed",
+            error="Job search failed. Check the worker logs for details.",
         )
-    finally:
-        if temp_resume_path and os.path.exists(temp_resume_path):
-            try:
-                os.unlink(temp_resume_path)
-            except Exception:
-                pass
+    status = "running" if state in ("STARTED", "RETRY") else "pending"
+    return TaskStatusResponse(task_id=task_id, status=status)
 
 
 @app.get("/jobs")
@@ -728,4 +715,4 @@ async def career_chat_history(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000)

@@ -1,5 +1,8 @@
 // Configuration
-const API_BASE_URL = 'http://localhost:8000';
+// Behind Nginx (port 80/443) the API is same-origin under /api; otherwise call it directly.
+const API_BASE_URL = window.location.protocol !== 'file:' && ['', '80', '443'].includes(window.location.port)
+    ? '/api'
+    : 'http://localhost:8000';
 
 // DOM Elements
 const tabs = document.querySelectorAll('.tab-btn');
@@ -82,10 +85,11 @@ jobSearchForm.addEventListener('submit', async (e) => {
         
         if (!response.ok) {
             const errorData = await response.json();
-            throw new Error(errorData.detail || 'Failed to process job search');
+            throw new Error(errorData.detail || errorData.error || 'Failed to process job search');
         }
         
-        const data = await response.json();
+        const { task_id } = await response.json();
+        const data = await waitForTask(task_id);
         displayResults(data);
         
     } catch (error) {
@@ -98,6 +102,26 @@ jobSearchForm.addEventListener('submit', async (e) => {
         searchBtn.querySelector('.spinner').style.display = 'none';
     }
 });
+
+// Poll the queued job search until it completes or fails
+async function waitForTask(taskId, intervalMs = 3000, timeoutMs = 15 * 60 * 1000) {
+    const deadline = Date.now() + timeoutMs;
+    
+    while (Date.now() < deadline) {
+        const response = await fetch(`${API_BASE_URL}/tasks/${taskId}`);
+        if (!response.ok) {
+            throw new Error('Failed to check job search status');
+        }
+        
+        const task = await response.json();
+        if (task.status === 'complete') return task.result;
+        if (task.status === 'failed') throw new Error(task.error);
+        
+        await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+    
+    throw new Error('Job search timed out. Please try again.');
+}
 
 // Display Results
 function displayResults(data) {

@@ -47,7 +47,8 @@ DB_NAME     = os.getenv("DB_NAME", "job_ai_agent")
 DATABASE_URL = (
     f"postgresql+psycopg2://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 )
-config.set_main_option("sqlalchemy.url", DATABASE_URL)
+# "%" must be doubled because Alembic's config parser interpolates it
+config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
 # Set up Python logging from alembic.ini
 if config.config_file_name is not None:
